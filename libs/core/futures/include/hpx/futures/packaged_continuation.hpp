@@ -22,6 +22,7 @@
 #include <hpx/modules/threading_base.hpp>
 
 #if defined(HPX_HAVE_TEXTUAL_STD_INCLUDES)
+#include <atomic>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -199,8 +200,8 @@ namespace hpx::lcos::detail {
     protected:
         bool try_start()
         {
-            std::lock_guard<mutex_type> l(mtx_);
-            if (canceled_)
+            std::lock_guard<mutex_type> l(this->mtx_);
+            if (canceled_.load(std::memory_order_relaxed))
             {
                 return false;
             }
@@ -263,7 +264,6 @@ namespace hpx::lcos::detail {
             threads::thread_id_ref_type id;
             threads::thread_schedule_hint const hint = spawner(
                 [this_ = HPX_MOVE(this_), f = HPX_MOVE(f)]() mutable -> void {
-                    reset_id r(*this_);
                     this_->template run_impl<Unwrap>(HPX_MOVE(f));
                 },
                 desc, id, policy, size);
@@ -285,60 +285,79 @@ namespace hpx::lcos::detail {
         template <typename... Ts>
         void set_value(Ts&&... ts)
         {
-            this->try_set_value(HPX_FORWARD(Ts, ts)...);
+            if (!this->try_set_value(HPX_FORWARD(Ts, ts)...))
+            {
+                if (!canceled_.load(std::memory_order_acquire))
+                {
+                    HPX_THROW_EXCEPTION(hpx::error::promise_already_satisfied,
+                        "continuation::set_value",
+                        "data has already been set for this future");
+                }
+            }
         }
 
-        void set_exception(std::exception_ptr e) override
+        void set_exception(std::exception_ptr data)
         {
-            this->try_set_exception(HPX_MOVE(e));
+            if (!this->try_set_exception(HPX_MOVE(data)))
+            {
+                if (!canceled_.load(std::memory_order_acquire))
+                {
+                    HPX_THROW_EXCEPTION(hpx::error::promise_already_satisfied,
+                        "continuation::set_exception",
+                        "data has already been set for this future");
+                }
+            }
+        }
+
+        void cancel() override
+        {
+            hpx::intrusive_ptr<continuation> this_(this);
+            std::unique_lock<mutex_type> l(this->mtx_);
+
+            if (this->is_ready() || canceled_.load(std::memory_order_relaxed))
+                return;
+
+            if (!this->try_claim_shared_state_nowait())
+                return;
+
+            if (!started_)
+            {
+                started_ = true;
+            }
+            else if (id_ != threads::invalid_thread_id)
+            {
+                try
+                {
+                    // interrupt the executing thread while holding mtx_ so
+                    // ~reset_id() cannot let the thread exit before interrupt
+                    threads::interrupt_thread(id_);
+                }
+                catch (...)
+                {
+                    this->release_claimed_shared_state();
+                    throw;
+                }
+            }
+            else
+            {
+                this->release_claimed_shared_state();
+                l.unlock();
+                HPX_THROW_EXCEPTION(hpx::error::future_can_not_be_cancelled,
+                    "continuation::cancel",
+                    "future can't be canceled at this time");
+            }
+
+            canceled_.store(true, std::memory_order_release);
+            l.unlock();
+
+            this->finish_set_error(hpx::error::future_cancelled,
+                "continuation::cancel", "future has been canceled");
         }
 
         // cancellation support
         bool cancelable() const noexcept override
         {
             return true;
-        }
-
-        void cancel() override
-        {
-            hpx::intrusive_ptr<continuation> this_(this);    // keep alive
-
-            std::unique_lock<mutex_type> l(this->mtx_);
-            if (this->is_ready())
-            {
-                return;    // nothing we can do
-            }
-
-            if (!this->started_)
-            {
-                this->started_ = true;
-                this->canceled_ = true;
-
-                l.unlock();
-                this->try_set_error(hpx::error::future_cancelled,
-                    "continuation<Future, ContResult>::cancel",
-                    "future has been canceled");
-                return;
-            }
-
-            if (id_ != threads::invalid_thread_id)
-            {
-                // interrupt the executing thread while holding mtx_ so
-                // ~reset_id() cannot let the thread exit before interrupt
-                threads::interrupt_thread(id_);
-
-                l.unlock();
-                this->try_set_error(hpx::error::future_cancelled,
-                    "continuation<Future, ContResult>::cancel",
-                    "future has been canceled");
-            }
-            else
-            {
-                l.unlock();
-                HPX_THROW_EXCEPTION(hpx::error::future_can_not_be_cancelled,
-                    "continuation<Future, ContResult>::cancel",
-                    "future can't be canceled at this time");
-            }
         }
 
     public:
@@ -414,7 +433,7 @@ namespace hpx::lcos::detail {
 
     protected:
         bool started_;
-        bool canceled_;
+        std::atomic<bool> canceled_{false};
         threads::thread_id_type id_;
         std::decay_t<F> f_;
     };

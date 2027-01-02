@@ -484,29 +484,69 @@ namespace hpx::lcos::detail {
             return base_type::get_result_void(&storage_, ec);
         }
 
+    protected:
+        // Move the shared state from 'empty' to 'constructing' without waiting.
+        // Return false if the state is already being constructed or ready.
+        bool try_claim_shared_state_nowait() noexcept
+        {
+            state expected = empty;
+            return state_.compare_exchange_strong(expected, constructing,
+                std::memory_order_acq_rel, std::memory_order_acquire);
+        }
+
+        void release_claimed_shared_state() noexcept
+        {
+            state_.store(empty, std::memory_order_release);
+        }
+
+        void finish_set_error(error e, char const* f, char const* msg)
+        {
+            try
+            {
+                HPX_THROW_EXCEPTION(e, f, msg);
+            }
+            catch (...)
+            {
+                set_exception_claimed(std::current_exception());
+            }
+        }
+
     private:
+        static std::unique_lock<mutex_type> lock_uninterruptible(
+            mutex_type& mtx)
+        {
+            std::unique_lock<mutex_type> l(mtx, std::try_to_lock);
+            if (!l.owns_lock())
+            {
+                scoped_disable_interruption di;
+                l.lock();
+            }
+            return l;
+        }
+
         // Move the shared state from 'empty' to 'constructing'. While another
         // setter is constructing, wait for it: its constructor may throw and
         // leave the state 'empty' again, in which case this setter has to
         // store its result. Return false if the state is already ready.
-        bool try_claim_shared_state(char const* func)
+        bool try_claim_shared_state(char const* /*func*/) noexcept
         {
             state expected = empty;
-            while (!state_.compare_exchange_strong(expected, constructing,
+            while (!state_.compare_exchange_weak(expected, constructing,
                 std::memory_order_acq_rel, std::memory_order_acquire))
             {
-                if (expected != constructing)
+                if (expected == constructing)
                 {
-                    return false;
+                    scoped_disable_interruption di;
+                    util::yield_while(
+                        [this]() {
+                            return state_.load(std::memory_order_acquire) ==
+                                constructing;
+                        },
+                        "future_data_base::try_claim_shared_state");
+                    expected = empty;
+                    continue;
                 }
-
-                util::yield_while(
-                    [this] {
-                        return state_.load(std::memory_order_acquire) ==
-                            constructing;
-                    },
-                    func);
-                expected = empty;
+                return false;
             }
             return true;
         }
@@ -552,73 +592,66 @@ namespace hpx::lcos::detail {
                 throw;
             }
 
-            decltype(on_completed_) on_completed;
-            {
-                scoped_disable_interruption di;
+            // At this point the lock needs to be acquired to safely access the
+            // registered continuations
+            std::unique_lock<mutex_type> l = lock_uninterruptible(mtx_);
+            [[maybe_unused]] util::ignore_while_checking<decltype(l)> il(&l);
 
-                // At this point the lock needs to be acquired to safely access
-                // the registered continuations
-                std::unique_lock<mutex_type> l(mtx_);
-                [[maybe_unused]] util::ignore_while_checking<decltype(l)> il(
-                    &l);
+            // handle all threads waiting for the future to become ready
+            auto on_completed = HPX_MOVE(on_completed_);
+            on_completed_.clear();
 
-                // handle all threads waiting for the future to become ready
-                on_completed = HPX_MOVE(on_completed_);
-                on_completed_.clear();
+            // The value has been set, changing the state to 'value' at this
+            // point signals to all other threads that this future is ready.
+            HPX_ASSERT(state_.load(std::memory_order_relaxed) == constructing);
+            state_.store(value, std::memory_order_release);
 
-                // The value has been set, changing the state to 'value' at this
-                // point signals to all other threads that this future is ready.
-                HPX_ASSERT(
-                    state_.load(std::memory_order_relaxed) == constructing);
-                state_.store(value, std::memory_order_release);
+            // reset runs_child_ thread id to avoid keeping the thread alive
+            // as long as the future
+            this->base_type::runs_child_.reset();
 
-                // reset runs_child_ thread id to avoid keeping the thread
-                // alive as long as the future
-                this->base_type::runs_child_.reset();
+            // --- CAUSAL TRACING SIGNAL --------------------------------------
+            // Emitted after the store sets state to `value` (so any
+            // newly-woken consumer observes a ready future) and before
+            // notify_one() (so the producer message precedes the consumer wake
+            // in Tracy). The `this` pointer is the stable future_data
+            // correlation key.
+            hpx::tracing::future_fulfilled(this);
+            // ----------------------------------------------------------------
 
-                // --- CAUSAL TRACING SIGNAL ----------------------------------
-                // Emitted after the store sets state to `value` (so any
-                // newly-woken consumer observes a ready future) and before
-                // notify_one() (so the producer message precedes the consumer
-                // wake in Tracy). The `this` pointer is the stable future_data
-                // correlation key.
-                hpx::tracing::future_fulfilled(this);
-                // ------------------------------------------------------------
-
-                // 26111: Caller failing to release lock 'this->mtx_'
-                // 26115: Failing to release lock 'this->mtx_'
-                // 26800: Use of a moved from object 'l'
+            // 26111: Caller failing to release lock 'this->mtx_'
+            // 26115: Failing to release lock 'this->mtx_'
+            // 26800: Use of a moved from object 'l'
 #if defined(HPX_MSVC)
 #pragma warning(push)
 #pragma warning(disable : 26111 26115 26800)
 #endif
 
-                // Note: we use notify_one repeatedly instead of notify_all as
-                //       we know:
-                //
-                //       a. that most of the time we have at most one thread
-                //          waiting on the future (most futures are not shared),
-                //          and
-                //       b. our implementation of condition_variable::notify_one
-                //          relinquishes the lock before resuming the waiting
-                //          thread that avoids suspension of this thread when it
-                //          tries to re-lock the mutex while exiting from
-                //          condition_variable::wait
-                while (cond_.notify_one(
-                    HPX_MOVE(l), threads::thread_priority::boost))
-                {
-                    l = std::unique_lock<mutex_type>(mtx_);
-                }
+            // Note: we use notify_one repeatedly instead of notify_all as we
+            //       know:
+            //
+            //       a. that most of the time we have at most one thread
+            //          waiting on the future (most futures are not shared),
+            //          and
+            //       b. our implementation of condition_variable::notify_one
+            //          relinquishes the lock before resuming the waiting
+            //          thread that avoids suspension of this thread when it
+            //          tries to re-lock the mutex while exiting from
+            //          condition_variable::wait
+            while (
+                cond_.notify_one(HPX_MOVE(l), threads::thread_priority::boost))
+            {
+                l = lock_uninterruptible(mtx_);
+            }
 
-                // Note: cv.notify_one() above 'consumes' the lock 'l' and
-                //       leaves it unlocked when returning.
-                HPX_ASSERT_DOESNT_OWN_LOCK(l);
-                il.reset_owns_registration();
+            // Note: cv.notify_one() above 'consumes' the lock 'l' and leaves
+            //       it unlocked when returning.
+            HPX_ASSERT_DOESNT_OWN_LOCK(l);
+            il.reset_owns_registration();
 
 #if defined(HPX_MSVC)
 #pragma warning(pop)
 #endif
-            }
 
             // invoke the callback (continuation) function
             if (!on_completed.empty())
@@ -627,6 +660,81 @@ namespace hpx::lcos::detail {
             }
 
             return true;
+        }
+
+        void set_exception_claimed(std::exception_ptr data)
+        {
+            // set the data
+            auto* exception_ptr =
+                reinterpret_cast<std::exception_ptr*>(&storage_);
+            hpx::construct_at(exception_ptr, HPX_MOVE(data));
+
+            // At this point the lock needs to be acquired to safely access the
+            // registered continuations
+            std::unique_lock<mutex_type> l = lock_uninterruptible(mtx_);
+            [[maybe_unused]] util::ignore_while_checking<decltype(l)> il(&l);
+
+            // handle all threads waiting for the future to become ready
+            auto on_completed = HPX_MOVE(on_completed_);
+            on_completed_.clear();
+
+            // The value has been set, changing the state to 'exception' at
+            // this point signals to all other threads that this future is
+            // ready.
+            HPX_ASSERT(state_.load(std::memory_order_relaxed) == constructing);
+            state_.store(exception, std::memory_order_release);
+
+            // reset runs_child_ thread id to avoid keeping the thread alive
+            // as long as the future
+            this->base_type::runs_child_.reset();
+
+            // --- CAUSAL TRACING SIGNAL --------------------------------------
+            // Mirrors the set_value() placement: after state is set to
+            // `exception` (atomic store), before notify_one() wakes consumers.
+            // Emits a bright-red Tracy message so exception propagation paths
+            // are visually distinct from value-fulfillment paths.
+            hpx::tracing::future_exception_set(this);
+            // ----------------------------------------------------------------
+
+            // 26111: Caller failing to release lock 'this->mtx_'
+            // 26115: Failing to release lock 'this->mtx_'
+            // 26800: Use of a moved from object 'l'
+#if defined(HPX_MSVC)
+#pragma warning(push)
+#pragma warning(disable : 26111 26115 26800)
+#endif
+
+            // Note: we use notify_one repeatedly instead of notify_all as we
+            //       know:
+            //
+            //       a. that most of the time we have at most one thread
+            //          waiting on the future (most futures are not shared),
+            //          and
+            //       b. our implementation of condition_variable::notify_one
+            //          relinquishes the lock before resuming the waiting
+            //          thread that avoids suspension of this thread when it
+            //          tries to re-lock the mutex while exiting from
+            //          condition_variable::wait
+            while (
+                cond_.notify_one(HPX_MOVE(l), threads::thread_priority::boost))
+            {
+                l = lock_uninterruptible(mtx_);
+            }
+
+            // Note: cv.notify_one() above 'consumes' the lock 'l' and leaves
+            //       it unlocked when returning.
+            HPX_ASSERT_DOESNT_OWN_LOCK(l);
+            il.reset_owns_registration();
+
+#if defined(HPX_MSVC)
+#pragma warning(pop)
+#endif
+
+            // invoke the callback (continuation) function
+            if (!on_completed.empty())
+            {
+                handle_on_completed(HPX_MOVE(on_completed));
+            }
         }
 
         bool set_exception_impl(
@@ -645,86 +753,7 @@ namespace hpx::lcos::detail {
                 return false;
             }
 
-            // set the data
-            auto* exception_ptr =
-                reinterpret_cast<std::exception_ptr*>(&storage_);
-            hpx::construct_at(exception_ptr, HPX_MOVE(data));
-
-            decltype(on_completed_) on_completed;
-            {
-                scoped_disable_interruption di;
-
-                // At this point the lock needs to be acquired to safely access
-                // the registered continuations
-                std::unique_lock<mutex_type> l(mtx_);
-                [[maybe_unused]] util::ignore_while_checking<decltype(l)> il(
-                    &l);
-
-                // handle all threads waiting for the future to become ready
-                on_completed = HPX_MOVE(on_completed_);
-                on_completed_.clear();
-
-                // The value has been set, changing the state to 'exception' at
-                // this point signals to all other threads that this future is
-                // ready.
-                HPX_ASSERT(
-                    state_.load(std::memory_order_relaxed) == constructing);
-                state_.store(exception, std::memory_order_release);
-
-                // reset runs_child_ thread id to avoid keeping the thread
-                // alive as long as the future
-                this->base_type::runs_child_.reset();
-
-                // --- CAUSAL TRACING SIGNAL ----------------------------------
-                // Mirrors the set_value() placement: after state is set to
-                // `exception` (atomic store), before notify_one() wakes
-                // consumers. Emits a bright-red Tracy message so exception
-                // propagation paths are visually distinct from
-                // value-fulfillment paths.
-                hpx::tracing::future_exception_set(this);
-                // ------------------------------------------------------------
-
-                // 26111: Caller failing to release lock 'this->mtx_'
-                // 26115: Failing to release lock 'this->mtx_'
-                // 26800: Use of a moved from object 'l'
-#if defined(HPX_MSVC)
-#pragma warning(push)
-#pragma warning(disable : 26111 26115 26800)
-#endif
-
-                // Note: we use notify_one repeatedly instead of notify_all as
-                //       we know:
-                //
-                //       a. that most of the time we have at most one thread
-                //          waiting on the future (most futures are not shared),
-                //          and
-                //       b. our implementation of condition_variable::notify_one
-                //          relinquishes the lock before resuming the waiting
-                //          thread that avoids suspension of this thread when it
-                //          tries to re-lock the mutex while exiting from
-                //          condition_variable::wait
-                while (cond_.notify_one(
-                    HPX_MOVE(l), threads::thread_priority::boost))
-                {
-                    l = std::unique_lock<mutex_type>(mtx_);
-                }
-
-                // Note: cv.notify_one() above 'consumes' the lock 'l' and
-                //       leaves it unlocked when returning.
-                HPX_ASSERT_DOESNT_OWN_LOCK(l);
-                il.reset_owns_registration();
-
-#if defined(HPX_MSVC)
-#pragma warning(pop)
-#endif
-            }
-
-            // invoke the callback (continuation) function
-            if (!on_completed.empty())
-            {
-                handle_on_completed(HPX_MOVE(on_completed));
-            }
-
+            set_exception_claimed(HPX_MOVE(data));
             return true;
         }
 
@@ -1229,64 +1258,93 @@ namespace hpx::lcos::detail {
         }
 
     public:
-        template <typename... Ts>
-        void set_value(Ts&&... ts)
-        {
-            this->try_set_value(HPX_FORWARD(Ts, ts)...);
-        }
-
-        void set_exception(std::exception_ptr e) override
-        {
-            this->try_set_exception(HPX_MOVE(e));
-        }
-
         // cancellation support
         bool cancelable() const noexcept override
         {
             return true;
         }
 
+        template <typename... Ts>
+        void set_value(Ts&&... ts)
+        {
+            if (!this->try_set_value(HPX_FORWARD(Ts, ts)...))
+            {
+                if (!canceled_.load(std::memory_order_acquire))
+                {
+                    HPX_THROW_EXCEPTION(hpx::error::promise_already_satisfied,
+                        "cancelable_task_base<Result>::set_value",
+                        "data has already been set for this future");
+                }
+            }
+        }
+
+        void set_exception(std::exception_ptr e) override
+        {
+            if (!this->try_set_exception(HPX_MOVE(e)))
+            {
+                if (!canceled_.load(std::memory_order_acquire))
+                {
+                    HPX_THROW_EXCEPTION(hpx::error::promise_already_satisfied,
+                        "cancelable_task_base<Result>::set_exception",
+                        "data has already been set for this future");
+                }
+            }
+        }
+
         void cancel() override
         {
             hpx::intrusive_ptr<cancelable_task_base> this_(
                 this);    // keep alive
+            std::unique_lock<mutex_type> l(this->mtx_);
 
-            if (!this->started_test_and_set())
+            if (this->is_ready() || canceled_.load(std::memory_order_relaxed))
             {
-                this->try_set_error(hpx::error::future_cancelled,
-                    "cancelable_task_base<Result>::cancel",
-                    "future has been canceled");
                 return;
             }
 
-            if (this->is_ready())
+            if (!this->try_claim_shared_state_nowait())
             {
-                return;    // nothing we can do
+                return;    // worker is already completing the shared state
             }
 
-            std::unique_lock<mutex_type> l(mtx_);
-            if (id_ != threads::invalid_thread_id)
+            if (!this->started_test_and_set())
             {
-                // interrupt the executing thread while holding mtx_ so
-                // ~reset_id() cannot let the thread exit before interrupt
-                threads::interrupt_thread(id_);
-
-                l.unlock();
-                this->try_set_error(hpx::error::future_cancelled,
-                    "cancelable_task_base<Result>::cancel",
-                    "future has been canceled");
+                // task had not started yet; started_ is now set so it won't run
+            }
+            else if (id_ != threads::invalid_thread_id)
+            {
+                try
+                {
+                    // interrupt the executing thread while holding mtx_ so
+                    // ~reset_id() cannot let the thread exit before interrupt
+                    threads::interrupt_thread(id_);
+                }
+                catch (...)
+                {
+                    this->release_claimed_shared_state();
+                    throw;
+                }
             }
             else
             {
+                this->release_claimed_shared_state();
                 l.unlock();
                 HPX_THROW_EXCEPTION(hpx::error::future_can_not_be_cancelled,
                     "cancelable_task_base<Result>::cancel",
                     "future can't be canceled at this time");
             }
+
+            canceled_.store(true, std::memory_order_release);
+            l.unlock();
+
+            this->finish_set_error(hpx::error::future_cancelled,
+                "cancelable_task_base<Result>::cancel",
+                "future has been canceled");
         }
 
     protected:
         threads::thread_id_type id_;
+        std::atomic<bool> canceled_{false};
     };
 }    // namespace hpx::lcos::detail
 
